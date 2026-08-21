@@ -79,7 +79,9 @@ class Stream(NamedTuple):
 def timestampToUnixUs(timestamp: int) -> int:
     # Convert Windows' GetSystemTimeAsFileTime to Unix timestamp in microseconds
     # https://stackoverflow.com/questions/1695288/getting-the-current-time-in-milliseconds-from-the-system-clock-in-windows
-    timestamp_us = int(timestamp / 10 - 11644473600000000)
+    # Use integer division: FILETIME values are ~1.2e17, which is beyond the
+    # precision of a float64, so float division silently loses microseconds.
+    timestamp_us = int(timestamp // 10 - 11644473600000000)
     if timestamp_us <= 0: timestamp_us = 0
     return timestamp_us
 
@@ -149,12 +151,15 @@ def process_stream(file_bytes: mmap, file_pos: int) -> Stream:
     buf = data[header.committed_index:] + data[:header.committed_index]
 
     commands = []
+    # A command must at least contain its header: opcode (4 bytes) + size
+    # (4 bytes), plus an 8-byte timestamp for version 3 and later.
+    min_command_size = 16 if header.version >= 3 else 8
     i = len(buf)
     while i >= 4:
         i -= 4
         size = read_uint32(buf, i)
-        if size == 0 or size > i:
-            # We reached the end of the stream
+        if size == 0 or size < min_command_size or size > i:
+            # We reached the end of the stream, or the size field is corrupt
             break
         cmd = process_command(buf[i - size:i], header.version)
 

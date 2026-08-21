@@ -32,7 +32,7 @@ def create_vk_destroy_instance_command(vk_instance: int, p_allocator: int) -> Co
     data += vk_instance.to_bytes(8, sys.byteorder)
     # VkAllocationCallbacks
     data += p_allocator.to_bytes(8, sys.byteorder)
-    return Command(opcode=opcode, original_size=len(data) + 8, data=bytes(data))
+    return Command(timestamp=0, opcode=opcode, original_size=len(data) + 8, data=bytes(data))
 
 
 def create_command_data(commands: List[Command]) -> bytearray:
@@ -52,12 +52,38 @@ def create_dump(stream: Stream) -> bytearray:
     header.signature = b'GFXAPILOG\0'
     header.version = 2
     header.thread_id = stream.thread_id
-    # Convert Windows' GetSystemTimeAsFileTime to Unix timestamp
+    # Encode the Unix timestamp (in microseconds) as a Windows FILETIME value
+    # (100ns intervals since 1601-01-01 UTC). The decoder in print_gfx_logs.py
+    # converts it back with `timestamp // 10 - 11644473600000000`.
     # https://stackoverflow.com/questions/1695288/getting-the-current-time-in-milliseconds-from-the-system-clock-in-windows
-    header.last_written_time = (stream.timestamp + 11644473600000) * 10_000
+    header.last_written_time = stream.timestamp * 10 + 116444736000000000
     header.write_index = 0
     header.committed_index = 0
     header.capture_id = stream.capture_id
+    header.data_size = len(data)
+    res = b'\0' * ctypes.sizeof(header)
+    ctypes.memmove(res, ctypes.addressof(header), ctypes.sizeof(header))
+    return res + data
+
+
+def create_corrupt_dump(version: int, size_field: int, padding: int = 4) -> bytearray:
+    """Builds a dump whose ring buffer ends with a corrupt command size field.
+
+    The size field is too small to hold a command header, which used to make
+    `process_minidump` crash with an AssertionError instead of gracefully
+    stopping the parse.
+    """
+    data = bytearray()
+    data += b'\x00' * padding
+    data += size_field.to_bytes(4, byteorder='little')
+    header = Header()
+    header.signature = b'GFXAPILOG\0'
+    header.version = version
+    header.thread_id = 0
+    header.last_written_time = 0
+    header.write_index = 0
+    header.committed_index = 0
+    header.capture_id = 0
     header.data_size = len(data)
     res = b'\0' * ctypes.sizeof(header)
     ctypes.memmove(res, ctypes.addressof(header), ctypes.sizeof(header))
@@ -135,3 +161,29 @@ class ProcessMinidumpTestCase(unittest.TestCase):
             self.assertEqual(actual_stream.thread_id, expected_stream.thread_id)
             self.assertEqual(actual_stream.capture_id, expected_stream.capture_id)
             self.assertEqual(len(actual_stream.commands), len(expected_stream.commands))
+
+    def test_corrupt_command_size_does_not_crash(self):
+        # A size field of 4 is smaller than the v2 command header (8 bytes),
+        # which used to trigger an AssertionError in `process_command`.
+        dump = create_corrupt_dump(version=2, size_field=4)
+        streams = None
+        with mmap.mmap(-1, len(dump)) as mm:
+            mm.write(dump)
+            mm.seek(0)
+            streams = process_minidump(mm)
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0].error_message, None)
+        self.assertEqual(len(streams[0].commands), 0)
+
+    def test_corrupt_command_size_v3_does_not_crash(self):
+        # For version 3+, a command header is 16 bytes (timestamp + opcode +
+        # size), so a size field of 12 is also corrupt.
+        dump = create_corrupt_dump(version=3, size_field=12, padding=12)
+        streams = None
+        with mmap.mmap(-1, len(dump)) as mm:
+            mm.write(dump)
+            mm.seek(0)
+            streams = process_minidump(mm)
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0].error_message, None)
+        self.assertEqual(len(streams[0].commands), 0)

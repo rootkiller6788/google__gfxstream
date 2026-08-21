@@ -16,6 +16,7 @@
 import io
 
 import unittest
+from datetime import datetime
 from typing import Dict
 
 from . import opcodes
@@ -135,11 +136,15 @@ class ComandPrinterOutputTestCase(unittest.TestCase):
         cmd_printer.check_no_more_bytes()
         self.assertEqual(output.getvalue(), "") # Print nothing
 
-    def test_decode_zero_timestamp(self):
+    def test_decode_nonzero_timestamp(self):
         cmd_printer, output = self.get_printer("", 100)
         cmd_printer.write_timestamp(indent=0)
         cmd_printer.check_no_more_bytes()
-        self.assertEqual(output.getvalue(), "Recorded at: 1969-12-31 16:00:00.000100\n")
+        # The output contains the local time, so compute the expected string
+        # from the same `datetime.fromtimestamp` call rather than hardcoding a
+        # timezone-specific value.
+        expected = "Recorded at: {}\n".format(datetime.fromtimestamp(100 / 1000000.0))
+        self.assertEqual(output.getvalue(), expected)
 
 
 class SuccessfullyDecodesCommandTestCase(unittest.TestCase):
